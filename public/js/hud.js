@@ -226,12 +226,17 @@ export const hud = {
   deathText(txt) { const el = $('dp-timer'); if (el) el.textContent = txt; },
 
   // Battle Royale
-  brInfo(alive, zone) {
+  brInfo(alive, zone, left = -1) {
     const el = $('br-info'); if (!el) return;
     el.classList.remove('hidden');
     $('br-count').textContent = alive;
     const z = $('br-zone');
-    z.textContent = !zone ? '' : (zone.state === 'shrink' ? '· zone qui se referme' : (zone.state === 'done' ? '· zone finale' : '· zone stable'));
+    if (!zone) { z.textContent = ''; return; }
+    const clock = left >= 0 ? `${Math.floor(left / 60)}:${String(Math.floor(left % 60)).padStart(2, '0')}` : '';
+    const ph = zone.phase != null && zone.phases ? ` (${Math.min(zone.phase + 1, zone.phases)}/${zone.phases})` : '';
+    if (zone.state === 'done') z.textContent = '· zone finale';
+    else if (zone.state === 'shrink') z.textContent = `· la zone se referme${ph} ${clock}`;
+    else z.textContent = `· tempête dans ${clock}${ph}`;
   },
   brHide() {
     const el = $('br-info'); if (el) el.classList.add('hidden');

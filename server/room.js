@@ -19,13 +19,16 @@ function navFor(mapId) {
 }
 
 // Battle Royale : phases de la zone (to = fraction du rayon initial, dmg = PV/s hors zone)
+// Rythme façon Fortnite : longue attente avant le 1er resserrage, rétrécissements lents
+// qui s'accélèrent et deviennent plus douloureux vers la fin (~9 min au total).
 const BR_PHASES = [
-  { wait: 16, shrink: 16, to: 0.60, dmg: 2 },
-  { wait: 13, shrink: 14, to: 0.38, dmg: 3 },
-  { wait: 11, shrink: 12, to: 0.22, dmg: 5 },
-  { wait: 9, shrink: 10, to: 0.12, dmg: 8 },
-  { wait: 7, shrink: 8, to: 0.05, dmg: 12 },
-  { wait: 6, shrink: 7, to: 0.015, dmg: 20 },
+  { wait: 80, shrink: 70, to: 0.62, dmg: 1 },
+  { wait: 55, shrink: 60, to: 0.40, dmg: 2 },
+  { wait: 42, shrink: 48, to: 0.25, dmg: 3 },
+  { wait: 32, shrink: 38, to: 0.14, dmg: 5 },
+  { wait: 24, shrink: 30, to: 0.07, dmg: 7 },
+  { wait: 16, shrink: 22, to: 0.025, dmg: 10 },
+  { wait: 12, shrink: 16, to: 0.0, dmg: 12 },
 ];
 // Armes dispersées au sol (pistolets → fusils → snipers)
 const BR_LOOT_POOL = [
@@ -440,7 +443,7 @@ export class Room {
   }
   zoneMsg() {
     const z = this.zone;
-    return { cx: +z.cx.toFixed(1), cz: +z.cz.toFixed(1), r: +z.r.toFixed(2), nextR: +z.nextR.toFixed(2), phase: z.phase, state: z.state, shrinkTo: z.state === 'shrink' ? z.shrinkTo : 0 };
+    return { cx: +z.cx.toFixed(1), cz: +z.cz.toFixed(1), r: +z.r.toFixed(2), nextR: +z.nextR.toFixed(2), phase: z.phase, state: z.state, shrinkTo: z.state === 'shrink' ? z.shrinkTo : 0, next: Math.round(z.tChange), phases: BR_PHASES.length };
   }
   broadcastZone() { if (this.zone) this.broadcast({ t: 'zone', z: this.zoneMsg() }); }
 
