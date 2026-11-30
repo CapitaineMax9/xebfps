@@ -16,12 +16,15 @@ class Instancer {
     const m = new THREE.Matrix4().compose(new THREE.Vector3(x, y, z), new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, 0, 'YXZ')), new THREE.Vector3(sx, sy, sz));
     this.sets.get(key).list.push(m);
   }
-  build(group, geo = new THREE.BoxGeometry(1, 1, 1)) {
+  build(group, geo = new THREE.BoxGeometry(1, 1, 1), noShadow = false) {
     for (const [key, { mat, list }] of this.sets) {
       const im = new THREE.InstancedMesh(geo, mat, list.length);
       list.forEach((m, i) => im.setMatrixAt(i, m));
-      // seuls les grands éléments projettent une ombre (les petits détails coûtent cher pour rien)
-      im.castShadow = SHADOW_KEYS.has(key); im.receiveShadow = true;
+      // seuls les grands éléments projettent une ombre (les petits détails coûtent cher pour rien).
+      // Sur les grandes cartes, le décor ne projette aucune ombre : la passe d'ombre
+      // re-dessinerait des centaines d'instances (piliers, bâtiments lointains) pour un
+      // gain visuel nul. Les murs/maisons (mesh fusionné) continuent d'en projeter.
+      im.castShadow = !noShadow && SHADOW_KEYS.has(key); im.receiveShadow = true;
       group.add(im);
     }
   }
@@ -303,7 +306,8 @@ export function buildDecor(map, group, quality) {
   decals.receiveShadow = true;
   dec.add(decals);
 
-  inst.build(dec);
+  const bigMap = Math.max(SX, SZ) > 600;
+  inst.build(dec, undefined, bigMap);
   group.add(dec);
   return dec;
 }
