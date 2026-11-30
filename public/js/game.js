@@ -950,7 +950,10 @@ function updateBRClient(dt) {
     const d = Math.hypot(S.me.body.x - S.zone.cx, S.me.body.z - S.zone.cz);
     hud.zoneWarn(d > S.zone.r);
   } else hud.zoneWarn(false);
-  hud.brInfo(brAliveCount(), S.zone);
+  // compte à rebours de la tempête (comme Fortnite)
+  let left = -1;
+  if (S.zone && S.zone.next && S.zone.state !== 'done') left = Math.max(0, (S.zone.next - serverNow()) / 1000);
+  hud.brInfo(brAliveCount(), S.zone, left);
 }
 
 // ════════════════════════════════════════════════════════════════════════
