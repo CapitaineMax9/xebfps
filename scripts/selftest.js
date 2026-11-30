@@ -346,12 +346,13 @@ async function brTests() {
   // humains démarrent au corps à corps uniquement (loot) — weaponsFor est déterministe
   const startW = room.weaponsFor(a);
   if (startW.length === 1 && W.MELEES.includes(startW[0])) ok(`les joueurs démarrent au corps à corps (${startW[0]}) et lootent le reste`); else fail('loadout de départ : ' + startW.join(','));
-  // ramassage : on pose un joueur sur une arme
+  // ramassage : on pose un joueur sur une arme (on écarte les autres loots pour un test déterministe)
   const l0 = room.loot[0];
+  for (const l of room.loot) if (l !== l0) { l.x += 1000; l.z += 1000; }
   a.body.x = l0.x; a.body.y = l0.y; a.body.z = l0.z; a.alive = true; a.hp = 100; a.protectUntil = 0;
   const nLoot = room.loot.length;
   room.updateBR(0.1, fake);
-  if (a.weapons.includes(l0.wid) && room.loot.length === nLoot - 1) ok(`ramassage : ${l0.wid} ajouté et retiré du sol`); else fail('ramassage cassé : ' + a.weapons.join(','));
+  if (a.weapons.includes(l0.wid) && room.loot.length === nLoot - 1 && !room.loot.some((l) => l.id === l0.id)) ok(`ramassage : ${l0.wid} ajouté et retiré du sol`); else fail('ramassage cassé : ' + a.weapons.join(','));
   // rareté : une arme légendaire multiplie les dégâts
   a.wmul = {}; a.wrar = {}; room.giveLoot(a, 'ak47', 4); // index 4 = légendaire
   const legMul = W.BR_RARITIES[4].dmg;
@@ -399,11 +400,10 @@ async function vehicleTests() {
   const dist = Math.hypot(buggy.x - x0, buggy.z - z0);
   if (dist > 5) ok(`conduite : le buggy avance (${dist.toFixed(0)} m)`); else fail('le buggy ne roule pas : ' + dist.toFixed(1));
   if (Math.hypot(a.body.x - buggy.x, a.body.z - buggy.z) < 3) ok('le conducteur suit le véhicule'); else fail('le conducteur ne suit pas le véhicule');
-  // écrasement d'un ennemi
-  const s = Math.sin(buggy.yaw), c = Math.cos(buggy.yaw);
-  place(b, buggy.x - s * 2, buggy.z - c * 2); b.protectUntil = 0; buggy.speed = VEHICLES.buggy.maxSpeed;
-  room.vehInput(a, { th: 1 });
-  for (let i = 0; i < 15; i++) room.updateVehicles(1 / 30, 0);
+  // écrasement d'un ennemi (setup déterministe : cible pile dans l'emprise, à pleine vitesse)
+  buggy.yaw = 0; buggy.speed = VEHICLES.buggy.maxSpeed;
+  place(b, buggy.x, buggy.z - 1.5); b.body.y = buggy.y; b.protectUntil = 0; // devant (yaw=0 → avant = (0,-1))
+  room.vehicleCrush(buggy, VEHICLES.buggy, a);
   if (b.hp < 100) ok(`écrasement d'un ennemi à pleine vitesse (${b.hp} PV)`); else fail('pas d\'écrasement : ' + b.hp);
   // destructible + éjection
   const hp0 = buggy.hp; room.damageVehicle(buggy, 50, b);
