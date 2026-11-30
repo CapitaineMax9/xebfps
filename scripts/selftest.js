@@ -109,6 +109,7 @@ await weaponTests();
 await weaponTests2();
 await grenadeMagicTests();
 await brTests();
+await vehicleTests();
 await boardTests();
 await skinGenTests();
 await ACC.store.close();
@@ -372,6 +373,49 @@ async function brTests() {
   room.state = 'playing';
   room.kill(b, c, 'ak47', false, {});
   if (room.state === 'ended') ok('victoire au dernier survivant (fin de manche)'); else fail('la manche ne se termine pas, état ' + room.state);
+}
+
+async function vehicleTests() {
+  console.log('Véhicules');
+  const { VEHICLES } = await import('../shared/vehicles.js');
+  const room = new Room('t_veh', { mode: 'br', map: 'royaume', bots: 0, maxPlayers: 8 });
+  const mk = async (name, r = room) => { const { acc } = await ACC.authenticate(null, name); return r.addHuman(fakeWs([]), acc); };
+  const a = await mk('V1'), b = await mk('V2');
+  room.startMatch(false);
+  if (room.vehicles.size >= 8) ok(`${room.vehicles.size} véhicules sur la grande carte`); else fail('véhicules insuffisants : ' + room.vehicles.size);
+  const types = new Set([...room.vehicles.values()].map((v) => v.type));
+  if (['buggy', 'quad', 'tank', 'licorne'].every((t) => types.has(t))) ok('les 4 types sont présents'); else fail('types manquants : ' + [...types].join(','));
+  // petites cartes : aucun véhicule
+  const room2 = new Room('t_veh2', { mode: 'ffa', map: 'oasis', bots: 0, maxPlayers: 8 });
+  await mk('V3', room2); room2.startMatch(false);
+  if (room2.vehicles.size === 0) ok('aucun véhicule sur les petites cartes'); else fail('véhicules sur petite carte : ' + room2.vehicles.size);
+  const place = (p, x, z) => { p.body.x = x; p.body.y = 0; p.body.z = z; p.hp = 100; p.alive = true; p.protectUntil = 0; };
+  const buggy = [...room.vehicles.values()].find((v) => v.type === 'buggy'); buggy.y = 0;
+  place(a, buggy.x + 1, buggy.z); room.vehEnter(a, buggy.id);
+  if (a.veh === buggy.id && a.seat === 0 && buggy.occ[0] === a.id) ok('entrée dans le véhicule (conducteur)'); else fail('entrée : veh=' + a.veh + ' seat=' + a.seat);
+  room.vehInput(a, { th: 1, st: 0 });
+  const x0 = buggy.x, z0 = buggy.z;
+  for (let i = 0; i < 40; i++) room.updateVehicles(1 / 30, 0);
+  const dist = Math.hypot(buggy.x - x0, buggy.z - z0);
+  if (dist > 5) ok(`conduite : le buggy avance (${dist.toFixed(0)} m)`); else fail('le buggy ne roule pas : ' + dist.toFixed(1));
+  if (Math.hypot(a.body.x - buggy.x, a.body.z - buggy.z) < 3) ok('le conducteur suit le véhicule'); else fail('le conducteur ne suit pas le véhicule');
+  // écrasement d'un ennemi
+  const s = Math.sin(buggy.yaw), c = Math.cos(buggy.yaw);
+  place(b, buggy.x - s * 2, buggy.z - c * 2); b.protectUntil = 0; buggy.speed = VEHICLES.buggy.maxSpeed;
+  room.vehInput(a, { th: 1 });
+  for (let i = 0; i < 15; i++) room.updateVehicles(1 / 30, 0);
+  if (b.hp < 100) ok(`écrasement d'un ennemi à pleine vitesse (${b.hp} PV)`); else fail('pas d\'écrasement : ' + b.hp);
+  // destructible + éjection
+  const hp0 = buggy.hp; room.damageVehicle(buggy, 50, b);
+  if (buggy.hp < hp0) ok('le véhicule encaisse les tirs'); else fail('véhicule indestructible');
+  room.damageVehicle(buggy, 9999, b);
+  if (!room.vehicles.has(buggy.id) && a.veh === null) ok('destruction : explosion + éjection du conducteur'); else fail('destruction : existe=' + room.vehicles.has(buggy.id) + ' a.veh=' + a.veh);
+  // canon du tank (la destruction du buggy a pu terminer la manche : on relance l'état)
+  room.state = 'playing'; a.alive = true; a.veh = null; a.seat = -1;
+  const tank = [...room.vehicles.values()].find((v) => v.type === 'tank');
+  place(a, tank.x + 1, tank.z); room.vehEnter(a, tank.id); a.yaw = 0; a.pitch = 0;
+  const np = room.projectiles.length; room.vehFire(a);
+  if (room.projectiles.length > np) ok('canon du tank : obus explosif tiré'); else fail('le canon ne tire pas');
 }
 
 async function skinGenTests() {
