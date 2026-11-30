@@ -2,10 +2,11 @@
 import { TICK_RATE, SNAPSHOT_RATE, MAX_REWIND, PLAYER, CREDITS } from '../shared/constants.js';
 import { MAPS } from '../shared/maps.js';
 import { MODES, ggLevelWeapon, GUNGAME_LADDER } from '../shared/modes.js';
-import { WEAPONS, PRIMARIES, SECONDARIES, MELEES, MAGIC, GRENADES, GRENADE_STOCK, BR_RARITIES, pickBrRarity, minFireDelay } from '../shared/weapons.js';
+import { WEAPONS, PRIMARIES, SECONDARIES, MELEES, MAGIC, GRENADES, GRENADE_STOCK, BR_RARITIES, pickBrRarity, minFireDelay, dirFromAngles } from '../shared/weapons.js';
 import { SKINS } from '../shared/skins.js';
 import { raycastMap, rayPlayer, lineOfSight, HIT_HEAD, HIT_MULT } from '../shared/raycast.js';
 import { createBody, eyeHeight, collides } from '../shared/physics.js';
+import { VEHICLES, seatOffset, clampVeh } from '../shared/vehicles.js';
 import { NavGrid } from './nav.js';
 import { BotBrain, BOT_NAMES } from './bot.js';
 import * as ACC from './accounts.js';
@@ -101,6 +102,7 @@ export class Player {
     this.slowUntil = 0; this.slowMul = 1;
     this.shield = 0; this.shieldUntil = 0;
     this.blindUntil = 0;
+    this.veh = null; this.seat = -1; // véhicule occupé + siège (0 = conducteur)
   }
   get x() { return this.body.x; } get y() { return this.body.y; } get z() { return this.body.z; }
   eye() { return this.body.y + eyeHeight(this.body); }
@@ -147,6 +149,8 @@ export class Room {
     this.zone = null;
     this.loot = [];
     this.lootSeq = 0;
+    this.vehicles = new Map(); // véhicules (grandes cartes)
+    this.vehSeq = 0;
     this.brActive = false;
     this.zoneAcc = 0;
   }
@@ -188,6 +192,7 @@ export class Room {
       players: [...this.players.values()].map((q) => q.info()),
       endsAt: this.matchEnd, serverTime: now(), state: this.state, teamScore: this.teamScore,
       zone: this.zone ? this.zoneMsg() : null, loot: this.cfg.br ? this.lootMsg() : null,
+      vehicles: this.vehicleList(),
     });
     this.broadcast({ t: 'pjoin', p: p.info() }, p);
     this.broadcast({ t: 'chat', sys: true, msg: `${p.name} a rejoint la partie.` });
@@ -224,6 +229,7 @@ export class Room {
 
   removePlayer(p) {
     if (!this.players.has(p.id)) return;
+    this.leaveVehicleIfAny(p);
     this.players.delete(p.id);
     for (const tr of this.turrets) if (tr.owner === p) tr.owner = null;
     this.broadcast({ t: 'pleave', id: p.id });
@@ -325,10 +331,14 @@ export class Room {
     // Battle Royale : zone + loot
     this.zone = null; this.loot = [];
     if (this.cfg.br) { this.initZone(); this.initLoot(); }
+    // Véhicules : sur les grandes cartes, tous modes confondus
+    for (const p of this.players.values()) { p.veh = null; p.seat = -1; }
+    this.initVehicles();
     this.broadcast({
       t: 'match', map: this.mapId, mode: this.mode, endsAt: this.matchEnd, serverTime: now(),
       players: [...this.players.values()].map((q) => q.info()),
       zone: this.zone ? this.zoneMsg() : null, loot: this.cfg.br ? this.lootMsg() : null,
+      vehicles: this.vehicleList(),
     });
     for (const p of this.players.values()) this.scheduleRespawn(p, 0.2 + (p.isBot ? Math.random() * 0.8 : 0));
     this.sendBoard();
@@ -536,6 +546,269 @@ export class Room {
     if (alive.length <= 1) { this.sendBoard(); this.endMatch(alive[0] || null); }
   }
 
+  // ── Véhicules ────────────────────────────────────────────────────────────
+  groundYAt(x, z) {
+    let gy = 0;
+    for (const b of this.map.boxes) {
+      if (b.y1 <= 2.2 && b.y1 > gy && x > b.x0 && x < b.x1 && z > b.z0 && z < b.z1) gy = b.y1;
+    }
+    return gy;
+  }
+
+  initVehicles() {
+    this.vehicles.clear(); this.vehSeq = 0;
+    const big = this.map.size && Math.max(this.map.size[0], this.map.size[1]) > 600;
+    if (!big || !this.nav || !this.nav.walkList.length) return;
+    const nav = this.nav;
+    const picks = ['buggy', 'quad', 'tank', 'licorne', 'buggy', 'quad'];
+    const count = 12;
+    const used = [];
+    for (let i = 0; i < count; i++) {
+      let x = 0, z = 0, ok = false;
+      for (let tr = 0; tr < 20 && !ok; tr++) {
+        const [cx, cz] = nav.center(nav.randomNode());
+        if (used.every((u) => Math.hypot(u[0] - cx, u[1] - cz) > 26)) { x = cx; z = cz; ok = true; }
+      }
+      if (!ok) continue;
+      used.push([x, z]);
+      this.spawnVehicle(picks[i % picks.length], x, this.groundYAt(x, z), z, Math.random() * Math.PI * 2);
+    }
+  }
+
+  spawnVehicle(type, x, y, z, yaw) {
+    if (!VEHICLES[type]) return null;
+    const def = VEHICLES[type];
+    const v = { id: ++this.vehSeq, type, x, y, z, yaw, speed: 0, hp: def.hp, maxHp: def.hp,
+      occ: new Array(def.seats).fill(null), th: 0, st: 0, boost: false, cannonAt: 0, lastHitBy: null };
+    this.vehicles.set(v.id, v);
+    return v;
+  }
+
+  vehicleList() {
+    return [...this.vehicles.values()].map((v) => ({
+      id: v.id, ty: v.type, p: [+v.x.toFixed(2), +v.y.toFixed(2), +v.z.toFixed(2)],
+      yaw: +v.yaw.toFixed(3), hp: Math.round(v.hp), occ: v.occ.map((o) => o || 0),
+    }));
+  }
+
+  vehSnapshot() {
+    const arr = [];
+    for (const v of this.vehicles.values()) {
+      arr.push([v.id, Math.round(v.x * 100), Math.round(v.y * 100), Math.round(v.z * 100),
+        Math.round(v.yaw * 1000), Math.round(v.speed * 10), Math.round(v.hp), v.occ[0] ? 1 : 0]);
+    }
+    return arr;
+  }
+
+  vehEnter(p, id) {
+    if (!p.alive || p.veh || this.state !== 'playing') return;
+    const v = this.vehicles.get(+id);
+    if (!v) return;
+    const def = VEHICLES[v.type];
+    if (Math.hypot(p.body.x - v.x, p.body.z - v.z) > def.half[1] + 4) return;
+    let seat = -1;
+    for (let s = 0; s < v.occ.length; s++) if (!v.occ[s]) { seat = s; break; }
+    if (seat < 0) return; // complet
+    v.occ[seat] = p.id; p.veh = v.id; p.seat = seat;
+    p.scoped = false;
+    this.broadcast({ t: 'vseat', veh: v.id, seat, pid: p.id });
+    if (!p.isBot) p.send({ t: 'vmine', veh: v.id, seat, ty: v.type });
+  }
+
+  vehExit(p, forced = false) {
+    const v = p.veh ? this.vehicles.get(p.veh) : null;
+    const seat = p.seat;
+    p.veh = null; p.seat = -1;
+    if (v) {
+      if (v.occ[seat] === p.id) v.occ[seat] = null;
+      if (seat === 0) { v.th = 0; v.st = 0; v.speed *= 0.3; }
+      // on pose le joueur à côté du véhicule (sur un emplacement libre)
+      const def = VEHICLES[v.type];
+      const s = Math.sin(v.yaw), c = Math.cos(v.yaw);
+      const off = def.half[0] + 1.4;
+      let ex = v.x + c * off, ez = v.z - s * off; // à droite
+      if (this.vehObstructed(ex, ez, 0, { half: [0.4, 0.4], height: 1.8 }, v.y)) { ex = v.x - c * off; ez = v.z + s * off; }
+      if (p.alive) { p.body.x = ex; p.body.z = ez; p.body.y = v.y; p.body.vx = 0; p.body.vz = 0; }
+    }
+    this.broadcast({ t: 'vseat', veh: v ? v.id : 0, seat: -1, pid: p.id });
+    if (!p.isBot && !forced) p.send({ t: 'vmine', veh: 0, seat: -1 });
+  }
+
+  vehInput(p, m) {
+    const v = p.veh ? this.vehicles.get(p.veh) : null;
+    if (!v || p.seat !== 0 || !p.alive) return;
+    v.th = clampVeh(Number(m.th) || 0, -1, 1);
+    v.st = clampVeh(Number(m.st) || 0, -1, 1);
+    v.boost = !!m.bo;
+  }
+
+  vehFire(p) {
+    const v = p.veh ? this.vehicles.get(p.veh) : null;
+    if (!v || p.seat !== 0 || !p.alive) return;
+    const def = VEHICLES[v.type];
+    if (!def.cannon) return;
+    const t = now();
+    if (v.cannonAt && t - v.cannonAt < def.cannon.cd) return;
+    v.cannonAt = t;
+    // tir de l'obus depuis le bout du canon, dans la direction de visée du conducteur
+    const dir = dirFromAngles(p.yaw, p.pitch);
+    const muzzle = [v.x - Math.sin(v.yaw) * (def.half[1] + 0.3), v.y + def.height + 0.1, v.z - Math.cos(v.yaw) * (def.half[1] + 0.3)];
+    this.launch(p, def.cannon.wid, muzzle, dir, 1.4);
+    this.broadcast({ t: 'vcannon', veh: v.id });
+  }
+
+  rayVehicle(ox, oy, oz, dx, dy, dz, maxT, v) {
+    // approximation sphérique (suffisant pour encaisser les tirs)
+    const def = VEHICLES[v.type];
+    const cx = v.x, cy = v.y + def.height * 0.55, cz = v.z;
+    const r = Math.hypot(def.half[0], def.half[1]) * 0.82;
+    const mx = ox - cx, my = oy - cy, mz = oz - cz;
+    const b = mx * dx + my * dy + mz * dz;
+    const c = mx * mx + my * my + mz * mz - r * r;
+    if (c > 0 && b > 0) return -1;
+    const disc = b * b - c;
+    if (disc < 0) return -1;
+    const tHit = -b - Math.sqrt(disc);
+    if (tHit < 0 || tHit > maxT) return -1;
+    return tHit;
+  }
+
+  vehObstructed(x, z, yaw, def, base) {
+    const boxes = this.map.boxes;
+    const s = Math.sin(yaw), c = Math.cos(yaw);
+    const hw = def.half[0], hl = def.half[1];
+    const pts = [[hl, hw], [hl, -hw], [-hl, hw], [-hl, -hw], [hl, 0], [-hl, 0], [0, hw], [0, -hw]];
+    for (const [f, r] of pts) {
+      const px = x + (-s) * f + c * r;
+      const pz = z + (-c) * f + (-s) * r;
+      for (let i = 0; i < boxes.length; i++) {
+        const b = boxes[i];
+        if (px > b.x0 && px < b.x1 && pz > b.z0 && pz < b.z1 && b.y1 > base + 0.6 && b.y0 < base + def.height) return true;
+      }
+    }
+    return false;
+  }
+
+  updateVehicles(dt, t) {
+    if (!this.vehicles.size) return;
+    for (const v of this.vehicles.values()) {
+      const def = VEHICLES[v.type];
+      let driver = v.occ[0] ? this.players.get(v.occ[0]) : null;
+      if (driver && (!driver.alive || driver.veh !== v.id)) driver = null;
+      // accélération / inertie
+      let acc = 0;
+      if (driver) acc = v.th > 0 ? def.accel * v.th : def.reverse * v.th;
+      v.speed += acc * dt;
+      const fr = def.friction * dt * (acc === 0 ? 1 : 0.35);
+      if (v.speed > 0) v.speed = Math.max(0, v.speed - fr);
+      else if (v.speed < 0) v.speed = Math.min(0, v.speed + fr);
+      const max = def.maxSpeed * (v.boost && def.boost ? def.boost : 1);
+      v.speed = clampVeh(v.speed, -def.reverse, max);
+      // braquage (proportionnel à la vitesse, s'inverse en marche arrière)
+      if (driver && Math.abs(v.speed) > 0.6) {
+        const sign = v.speed >= 0 ? 1 : -1;
+        v.yaw += v.st * def.turn * dt * sign * Math.min(1, Math.abs(v.speed) / 7);
+      }
+      // déplacement + collision décor
+      if (Math.abs(v.speed) > 0.02) {
+        const s = Math.sin(v.yaw), c = Math.cos(v.yaw);
+        const d = v.speed * dt;
+        const nx = v.x + (-s) * d, nz = v.z + (-c) * d;
+        const gy = this.groundYAt(nx, nz);
+        if (!this.vehObstructed(nx, nz, v.yaw, def, gy)) { v.x = nx; v.z = nz; v.y = gy; }
+        else v.speed *= -0.2; // choc amorti
+        this.vehicleCrush(v, def, driver);
+      }
+      // sièges : les occupants suivent le véhicule
+      const sn = Math.sin(v.yaw), cn = Math.cos(v.yaw);
+      for (let st = 0; st < v.occ.length; st++) {
+        const pid = v.occ[st]; if (!pid) continue;
+        const q = this.players.get(pid);
+        if (!q || !q.alive || q.veh !== v.id) { v.occ[st] = null; continue; }
+        const [ox, oz] = seatOffset(v.type, st);
+        q.body.x = v.x + cn * ox + sn * oz;
+        q.body.z = v.z - sn * ox + cn * oz;
+        q.body.y = v.y + 0.2;
+        q.body.vx = 0; q.body.vy = 0; q.body.vz = 0; q.body.onGround = true;
+      }
+    }
+  }
+
+  vehicleCrush(v, def, driver) {
+    if (!driver || Math.abs(v.speed) < def.crushSpeed) return;
+    const s = Math.sin(v.yaw), c = Math.cos(v.yaw);
+    const hw = def.half[0] + 0.45, hl = def.half[1] + 0.45;
+    const t = now();
+    for (const q of this.players.values()) {
+      if (!q.alive || q.veh) continue;
+      if (this.cfg.teams && q.team === driver.team && q !== driver) continue;
+      if (q === driver) continue;
+      const dx = q.body.x - v.x, dz = q.body.z - v.z;
+      const lf = (-s) * dx + (-c) * dz, lr = c * dx + (-s) * dz;
+      if (Math.abs(lf) < hl && Math.abs(lr) < hw && Math.abs(q.body.y - v.y) < 2.4) {
+        if (q.crushAt && t - q.crushAt < 500) continue;
+        q.crushAt = t;
+        const dmg = def.crush * Math.min(1.5, Math.abs(v.speed) / def.maxSpeed + 0.4);
+        const kx = (-s) * (v.speed >= 0 ? 1 : -1), kz = (-c) * (v.speed >= 0 ? 1 : -1);
+        const imp = [kx * 11, 5, kz * 11];
+        if (q.isBot) { q.body.vx += imp[0]; q.body.vy = Math.max(q.body.vy, imp[1]); q.body.vz += imp[2]; q.body.onGround = false; }
+        else q.send({ t: 'kb', v: imp.map((n) => +n.toFixed(2)) });
+        this.damage(q, driver, dmg, 'crush', false, { crush: true });
+      }
+    }
+  }
+
+  damageVehicle(v, amount, attacker) {
+    if (!v || v.hp <= 0) return;
+    const def = VEHICLES[v.type];
+    const amt = amount * (1 - (def.armor || 0));
+    v.hp -= amt;
+    if (attacker) v.lastHitBy = attacker;
+    if (attacker && !attacker.isBot) attacker.send({ t: 'vhit', veh: v.id, hp: Math.max(0, Math.round(v.hp)) });
+    if (v.hp <= 0) this.explodeVehicle(v, attacker);
+  }
+
+  explodeVehicle(v, attacker) {
+    const def = VEHICLES[v.type];
+    const killer = attacker || v.lastHitBy;
+    // éjecte et blesse les occupants
+    for (let s = 0; s < v.occ.length; s++) {
+      const pid = v.occ[s]; if (!pid) continue;
+      const q = this.players.get(pid);
+      v.occ[s] = null;
+      if (q) { q.veh = null; q.seat = -1; if (!q.isBot) q.send({ t: 'vmine', veh: 0, seat: -1 }); }
+    }
+    this.broadcast({ t: 'vboom', veh: v.id, p: [+v.x.toFixed(2), +(v.y + def.height * 0.5).toFixed(2), +v.z.toFixed(2)] });
+    this.vehicles.delete(v.id);
+    // explosion : dégâts de zone
+    if (this.state === 'playing') this.explodeAt(v.x, v.y + def.height * 0.5, v.z, 6, 120, killer || null, 'vehboom');
+  }
+
+  explodeAt(x, y, z, radius, dmg, owner, wid) {
+    for (const q of [...this.players.values()]) {
+      if (!q.alive) continue;
+      const cy = q.body.y + (q.body.crouch ? 0.7 : 1.0);
+      const d = Math.hypot(q.body.x - x, cy - y, q.body.z - z);
+      if (d > radius) continue;
+      if (!lineOfSight(this.map.boxes, x, y, z, q.body.x, cy, q.body.z)) continue;
+      const k = Math.max(0.15, 1 - d / radius);
+      const kx = (q.body.x - x) / (d || 1), kz = (q.body.z - z) / (d || 1);
+      const imp = [kx * 10 * k, 4 + 6 * k, kz * 10 * k];
+      if (q.isBot) { q.body.vx += imp[0]; q.body.vy = Math.max(q.body.vy, imp[1]); q.body.vz += imp[2]; q.body.onGround = false; }
+      else q.send({ t: 'kb', v: imp.map((n) => +n.toFixed(2)) });
+      this.damage(q, owner || q, dmg * k, wid || 'vehboom', false, {});
+    }
+    // dégâts aux autres véhicules proches (réaction en chaîne)
+    for (const v2 of [...this.vehicles.values()]) {
+      const d = Math.hypot(v2.x - x, v2.z - z);
+      if (d <= radius + 1) this.damageVehicle(v2, dmg * 0.6 * Math.max(0.2, 1 - d / (radius + 1)), owner);
+    }
+  }
+
+  leaveVehicleIfAny(p) {
+    if (p.veh) this.vehExit(p, true);
+  }
+
   // ── Boucle ───────────────────────────────────────────────────────────────
   tick(dt) {
     if (this.state === 'idle') return;
@@ -559,6 +832,7 @@ export class Room {
     }
     this.stepProjectiles(dt);
     this.updateWorldEffects(dt, t);
+    this.updateVehicles(dt, t);
     if (this.cfg.br) this.updateBR(dt, t);
     this.snapAcc += dt;
     if (this.snapAcc >= 1 / SNAPSHOT_RATE - 1e-4) { this.snapAcc = Math.min(this.snapAcc - 1 / SNAPSHOT_RATE, 1 / SNAPSHOT_RATE); this.sendSnapshot(t); }
@@ -589,7 +863,9 @@ export class Room {
       arr.push([p.id, Math.round(b.x * 100), Math.round(b.y * 100), Math.round(b.z * 100),
         Math.round(p.yaw * 1000), Math.round(p.pitch * 1000), flags, WEAPON_IDS.indexOf(p.cur), Math.round(b.crouchT * 100)]);
     }
-    this.broadcast({ t: 's', st: t, p: arr });
+    const msg = { t: 's', st: t, p: arr };
+    if (this.vehicles.size) msg.v = this.vehSnapshot();
+    this.broadcast(msg);
   }
 
   boardRows() {
@@ -615,6 +891,10 @@ export class Room {
       case 'nade': this.onNade(p, m); break;
       case 'cast': this.onCast(p, m); break;
       case 'loadout': this.setLoadout(p, m.lo); break;
+      case 'venter': this.vehEnter(p, m.id); break;
+      case 'vexit': this.vehExit(p); break;
+      case 'vin': this.vehInput(p, m); break;
+      case 'vfire': this.vehFire(p); break;
       case 'chat': {
         const msg = String(m.msg || '').slice(0, 140).trim();
         if (msg) this.broadcast({ t: 'chat', id: p.id, name: p.name, team: p.team, msg });
@@ -627,6 +907,14 @@ export class Room {
 
   onState(p, m) {
     if (!p.alive || m.sq !== p.spawnSeq) return;
+    // dans un véhicule : le serveur fait autorité sur la position ; on ne garde que la visée
+    if (p.veh) {
+      p.yaw = Number(m.yw) || 0;
+      p.pitch = Math.max(-1.6, Math.min(1.6, Number(m.pt) || 0));
+      const wv = WEAPON_IDS[m.w];
+      if (wv && p.weapons.includes(wv)) p.cur = wv;
+      return;
+    }
     const x = +m.x, y = +m.y, z = +m.z;
     if (![x, y, z].every(Number.isFinite)) return;
     const b = p.body;
@@ -742,9 +1030,22 @@ export class Room {
         const r = rayPlayer(o[0], o[1], o[2], dx, dy, dz, best, s.x, s.y, s.z, s.c, 0, s.yaw);
         if (r && r.t < best) { best = r.t; bestQ = q; bestG = r.g; }
       }
+      // véhicules : s'ils sont plus proches, ils bloquent la balle et encaissent
+      let bestV = null;
+      if (this.vehicles.size) {
+        for (const v of this.vehicles.values()) {
+          if (v.occ.includes(p.id)) continue; // pas son propre véhicule
+          const rv = this.rayVehicle(o[0], o[1], o[2], dx, dy, dz, Math.min(best, w.range), v);
+          if (rv >= 0 && rv < best) { best = rv; bestV = v; bestQ = null; bestG = -1; }
+        }
+      }
       const tEnd = Math.min(best, w.range);
-      ends.push([+(o[0] + dx * tEnd).toFixed(2), +(o[1] + dy * tEnd).toFixed(2), +(o[2] + dz * tEnd).toFixed(2), bestQ ? 1 : 0]);
-      if (bestQ) {
+      ends.push([+(o[0] + dx * tEnd).toFixed(2), +(o[1] + dy * tEnd).toFixed(2), +(o[2] + dz * tEnd).toFixed(2), (bestQ || bestV) ? 1 : 0]);
+      if (bestV) {
+        let amount = w.damage * Math.pow(w.rangeMod, best / 10);
+        if (p.cheats && p.cheats.oneshot) amount = 999;
+        this.damageVehicle(bestV, amount, p);
+      } else if (bestQ) {
         if (this.cfg.hsOnly && bestG !== HIT_HEAD) continue;
         let amount = w.damage * HIT_MULT[bestG] * Math.pow(w.rangeMod, best / 10);
         if (p.cheats && p.cheats.oneshot) amount = 999;
@@ -897,6 +1198,13 @@ export class Room {
           if (q === owner) amount *= P.self;
           else if (one) amount = 999;
           this.damage(q, owner, amount, pr.wid, false, {});
+        }
+        // le souffle endommage aussi les véhicules
+        if (this.vehicles.size) {
+          for (const v of [...this.vehicles.values()]) {
+            const d = Math.hypot(v.x - ox, v.z - oz);
+            if (d <= P.splash + 1.5) this.damageVehicle(v, w.damage * Math.max(0.25, 1 - d / (P.splash + 1.5)), owner);
+          }
         }
       } else if (hitQ && !(this.cfg.hsOnly && g !== HIT_HEAD)) {
         this.damage(hitQ, owner, one ? 999 : w.damage * HIT_MULT[g], pr.wid, g === HIT_HEAD, {});
@@ -1115,6 +1423,7 @@ export class Room {
 
   kill(victim, killer, wid, hs, extra) {
     victim.alive = false;
+    this.leaveVehicleIfAny(victim);
     victim.hp = 0;
     victim.deaths++;
     victim.streak = 0;

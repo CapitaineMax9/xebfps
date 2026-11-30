@@ -11,6 +11,8 @@ import { raycastMap, rayPlayer, HIT_HEAD } from '/shared/raycast.js';
 import { SKINS, itemFullName } from '/shared/skins.js';
 import { buildWorld, disposeWorld } from './world.js';
 import { buildWeapon, buildArms, buildAvatar, poseAvatar, buildProjectile } from './models.js';
+import { buildVehicle } from './vehicles.js';
+import { VEHICLES, seatOffset } from '/shared/vehicles.js';
 import { Effects } from './effects.js';
 import { Pipeline, GFX_PRESETS, GFX_LEVELS } from './gfx.js';
 import { X, codeTyped, panelEl, allowed, resync } from './x.js';
@@ -48,6 +50,8 @@ const S = {
   matchEnd: 0, state: 'playing', teamScore: [0, 0],
   board: [],
   keys: new Set(),
+  vehicles: new Map(),      // véhicules (id -> { type, group, snaps, x, y, z, yaw, hp, occ })
+  nearVeh: null,            // véhicule le plus proche (invite [E])
   mouse: { left: false, right: false },
   ui: null,                 // null | 'pause' | 'loadout' | 'chat'
   locked: false,
@@ -144,6 +148,7 @@ function newMe(id) {
     kills: 0, deaths: 0, respawnAt: 0, flinch: 0,
     mana: PLAYER.manaMax, manaMax: PLAYER.manaMax, nades: {}, curNade: 'he',
     slowUntil: 0, slowMul: 1, shield: 0, nextCast: 0, nextThrow: 0, curSpell: null, eliminated: false, wrar: {},
+    veh: null, seat: -1, vehType: null, // véhicule occupé
   };
 }
 
@@ -167,6 +172,7 @@ export function enterGame(msg) {
   for (const p of msg.players) if (p.id !== S.me.id) addRemote(p); else S.me.team = p.team;
   loadMap(msg.map);
   if (S.cfg.br) setupBR(msg.zone, msg.loot); else clearBR();
+  setupVehicles(msg.vehicles);
   hud.show();
   hud.endScreen(false);
   hud.death(false);
@@ -340,6 +346,7 @@ function updateRemotes(dt) {
       continue;
     }
     av.visible = alive;
+    if (p.inVehicle) { av.visible = false; if (p.tag) p.tag.visible = false; if (p.ghost) p.ghost.visible = false; continue; }
     if (!alive) continue;
     av.rotation.y = p.yaw;
     av.position.set(p.x, p.y, p.z);
@@ -416,7 +423,7 @@ function updateViewmodel(dt) {
   const now = performance.now();
   // canons rotatifs du minigun (tournent quand on vient de tirer)
   if (vm.model.userData.spin) { const firing = now - me.lastShot < 180 ? 1 : 0.15; vm.spinV = (vm.spinV || 0) * 0.9 + firing * 30 * 0.1; vm.model.userData.spin.rotation.z += vm.spinV * dt; }
-  vm.root.visible = me.alive && !me.scoped && S.state === 'playing';
+  vm.root.visible = me.alive && !me.scoped && !me.veh && S.state === 'playing';
   vm.flashT -= dt;
   vm.flash.visible = vm.flashT > 0;
   vm.kick *= Math.exp(-dt * 14);
@@ -946,6 +953,124 @@ function updateBRClient(dt) {
   hud.brInfo(brAliveCount(), S.zone);
 }
 
+// ════════════════════════════════════════════════════════════════════════
+// Véhicules (client) : rendu, interpolation, conduite, invite d'entrée
+// ════════════════════════════════════════════════════════════════════════
+function setupVehicles(list) {
+  clearVehicles();
+  if (Array.isArray(list)) for (const vd of list) spawnVehicleMesh(vd);
+}
+function spawnVehicleMesh(vd) {
+  if (!vd || S.vehicles.has(vd.id)) return;
+  let group;
+  try { group = buildVehicle(vd.ty); } catch { return; }
+  group.position.set(vd.p[0], vd.p[1], vd.p[2]);
+  group.rotation.y = vd.yaw || 0;
+  S.scene.add(group);
+  S.vehicles.set(vd.id, {
+    id: vd.id, type: vd.ty, group, snaps: [],
+    x: vd.p[0], y: vd.p[1], z: vd.p[2], yaw: vd.yaw || 0, speed: 0,
+    hp: vd.hp, maxHp: VEHICLES[vd.ty] ? VEHICLES[vd.ty].hp : vd.hp, occ: (vd.occ || []).slice(),
+  });
+}
+function removeVehicleMesh(id) {
+  const v = S.vehicles.get(id); if (!v) return;
+  S.scene.remove(v.group);
+  v.group.traverse((o) => { if (o.isMesh) { if (o.geometry) o.geometry.dispose(); if (o.material) { if (Array.isArray(o.material)) o.material.forEach((m) => m.dispose()); else o.material.dispose(); } } });
+  S.vehicles.delete(id);
+}
+function clearVehicles() {
+  for (const id of [...S.vehicles.keys()]) removeVehicleMesh(id);
+  S.vehicles.clear(); S.nearVeh = null;
+}
+function pushVehSnap(arr, st) {
+  if (!arr) return;
+  for (const e of arr) {
+    const v = S.vehicles.get(e[0]); if (!v) continue;
+    v.snaps.push({ t: st, x: e[1] / 100, y: e[2] / 100, z: e[3] / 100, yaw: e[4] / 1000, speed: e[5] / 10, hp: e[6] });
+    if (v.snaps.length > 24) v.snaps.shift();
+    v.hp = e[6];
+  }
+}
+function updateVehicles(dt) {
+  if (S.vehicles.size) {
+    const rt = view.rt || serverNow() - INTERP_DELAY;
+    const tt = performance.now() / 1000;
+    for (const v of S.vehicles.values()) {
+      const sn = v.snaps;
+      while (sn.length > 2 && sn[1].t <= rt) sn.shift();
+      if (sn.length) {
+        const a = sn[0], b = sn[1] || sn[0];
+        let k = 0;
+        if (b !== a && b.t > a.t) k = Math.max(0, Math.min(1.2, (rt - a.t) / (b.t - a.t)));
+        v.x = a.x + (b.x - a.x) * k; v.y = a.y + (b.y - a.y) * k; v.z = a.z + (b.z - a.z) * k;
+        let dy = b.yaw - a.yaw; if (dy > Math.PI) dy -= Math.PI * 2; if (dy < -Math.PI) dy += Math.PI * 2;
+        v.yaw = a.yaw + dy * Math.min(1, k);
+        v.speed = b.speed;
+      }
+      v.group.position.set(v.x, v.y, v.z);
+      v.group.rotation.y = v.yaw;
+      const ud = v.group.userData;
+      if (ud.turret) ud.turret.rotation.y = v.id === S.me.veh ? (S.me.yaw - v.yaw) : 0;
+      if (ud.flame) { const f = ud.flame; f.visible = Math.abs(v.speed) > 2; f.scale.z = 0.7 + Math.sin(tt * 30) * 0.3 + Math.min(1.6, Math.abs(v.speed) / 14); }
+    }
+  }
+  // invite d'entrée (véhicule le plus proche)
+  if (S.me.alive && !S.me.veh) {
+    let best = null, bd = 1e9;
+    for (const v of S.vehicles.values()) {
+      const def = VEHICLES[v.type]; if (!def) continue;
+      if (def.seats <= (v.occ ? v.occ.filter(Boolean).length : 0)) continue; // complet
+      const d = Math.hypot(v.x - S.me.body.x, v.z - S.me.body.z);
+      if (d < def.half[1] + 3.5 && d < bd) { bd = d; best = v; }
+    }
+    S.nearVeh = best;
+  } else S.nearVeh = null;
+}
+// Place le joueur local sur son siège (la caméra suit me.body) + viewmodel masqué.
+function updateMyVehicle() {
+  const me = S.me;
+  if (!me.veh) return;
+  const v = S.vehicles.get(me.veh);
+  if (!v) { me.veh = null; me.seat = -1; me.vehType = null; return; }
+  const [ox, oz] = seatOffset(me.vehType || v.type, me.seat < 0 ? 0 : me.seat);
+  const s = Math.sin(v.yaw), c = Math.cos(v.yaw);
+  const b = me.body;
+  b.x = v.x + c * ox + s * oz;
+  b.z = v.z - s * ox + c * oz;
+  b.y = v.y + 0.2;
+  b.vx = b.vy = b.vz = 0; b.onGround = true;
+}
+function driveInput(dt) {
+  const k = S.keys, typing = S.ui === 'chat';
+  let th = 0, st = 0;
+  if (!typing && S.ui === null) {
+    if (k.has('KeyW') || k.has('ArrowUp')) th += 1;
+    if (k.has('KeyS') || k.has('ArrowDown')) th -= 1;
+    if (k.has('KeyD') || k.has('ArrowRight')) st += 1;
+    if (k.has('KeyA') || k.has('ArrowLeft')) st -= 1;
+  }
+  const bo = !typing && (k.has('ShiftLeft') || k.has('ShiftRight')) ? 1 : 0;
+  S.me._vinAcc = (S.me._vinAcc || 0) + dt;
+  if (S.me._vinAcc >= 1 / CLIENT_SEND_RATE) { S.me._vinAcc = 0; send({ t: 'vin', th, st, bo }); }
+}
+function toggleVehicle() {
+  const me = S.me;
+  if (!me || !me.alive || S.ui !== null) return;
+  if (me.veh) { send({ t: 'vexit' }); return; }
+  if (S.nearVeh) send({ t: 'venter', id: S.nearVeh.id });
+}
+function vehPromptEl() {
+  let el = document.getElementById('veh-prompt');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'veh-prompt';
+    el.style.cssText = 'position:fixed;left:50%;bottom:22%;transform:translateX(-50%);background:rgba(10,14,20,.72);color:#fff;padding:7px 14px;border-radius:8px;font:600 15px system-ui;pointer-events:none;z-index:40;display:none;border:1px solid rgba(255,255,255,.15)';
+    document.body.appendChild(el);
+  }
+  return el;
+}
+
 function dirVec(a) { return new THREE.Vector3(a[0], a[1], a[2]); }
 
 function muzzleWorldPos() {
@@ -963,6 +1088,7 @@ function muzzleWorldPos() {
 }
 
 const tmpHB = new THREE.Vector3();
+const tmpV1 = new THREE.Vector3(), tmpV2 = new THREE.Vector3(), tmpV3 = new THREE.Vector3();
 function localTrace(o, d, range, pierce = false) {
   const mh = raycastMap(S.map.boxes, o.x, o.y, o.z, d.x, d.y, d.z, range);
   let best = Math.min(mh.t, range), pl = null, head = false;
@@ -1062,6 +1188,15 @@ function refreshNadeBelt() {
 function updateWeapon(dt) {
   const me = S.me;
   if (!me.alive || S.state !== 'playing') return;
+  // conducteur de tank : le clic gauche tire au canon (obus explosif)
+  if (me.veh && me.seat === 0 && me.vehType === 'tank') {
+    const nowT = performance.now();
+    if (S.mouse.left && nowT >= (me._cannonAt || 0)) {
+      me._cannonAt = nowT + VEHICLES.tank.cannon.cd;
+      send({ t: 'vfire' });
+    }
+    return;
+  }
   const w = WEAPONS[me.cur];
   const now = performance.now();
   // régénération du mana (local, le serveur corrige)
@@ -1133,6 +1268,8 @@ function updateMovement(dt) {
   const me = S.me;
   const b = me.body;
   if (!me.alive) return;
+  // dans un véhicule : le conducteur pilote, les occupants ne marchent pas (position gérée par le serveur)
+  if (me.veh) { if (me.seat === 0) driveInput(dt); return; }
   const k = S.keys;
   const typing = S.ui === 'chat';
   let fwd = 0, side = 0;
@@ -1188,6 +1325,22 @@ function updateCamera(dt) {
   const w = WEAPONS[me.cur];
   if (me.alive && me.scoped && w.scope) fov = vfovFrom(w.scope[me.scoped - 1]);
   if (Math.abs(cam.fov - fov) > 0.01) { cam.fov = fov; cam.updateProjectionMatrix(); }
+
+  // caméra 3e personne pendant la conduite (pour voir son véhicule)
+  if (me.alive && me.veh) {
+    const v = S.vehicles.get(me.veh);
+    const def = VEHICLES[me.vehType] || (v && VEHICLES[v.type]) || { half: [1, 2], height: 1.6 };
+    const baseY = v ? v.y : me.body.y;
+    const center = tmpV1.set(me.body.x, baseY + def.height + 0.4, me.body.z);
+    const dir = dirFromAngles(me.yaw, me.pitch);
+    const dist = def.half[1] + 5.5;
+    cam.position.set(center.x - dir[0] * dist, Math.max(center.y - dir[1] * dist + 1.1, baseY + 1.3), center.z - dir[2] * dist);
+    cam.rotation.set(me.pitch + me.punch + me.flinch, me.yaw + me.punchYaw, 0);
+    const fwd = tmpV2.set(0, 0, -1).applyQuaternion(cam.quaternion);
+    const up = tmpV3.set(0, 1, 0).applyQuaternion(cam.quaternion);
+    A.setListener(cam.position, fwd, up);
+    return;
+  }
 
   if (me.alive || S.state !== 'playing') {
     const b = me.body;
@@ -1421,6 +1574,21 @@ function updateHud(dt) {
   if (S.fpsAcc > 0.5) { hud.fps(st.showFps ? Math.round(S.fpsN / S.fpsAcc) : 0); S.fpsAcc = 0; S.fpsN = 0; }
   if (S.hudAcc < 0.05) return;
   S.hudAcc = 0;
+  // ── invite / infos véhicule ──
+  const vp = vehPromptEl();
+  if (me.alive && me.veh) {
+    const v = S.vehicles.get(me.veh);
+    const def = VEHICLES[me.vehType] || (v && VEHICLES[v.type]);
+    const hp = v ? Math.max(0, Math.round(v.hp)) : 0;
+    const mh = def ? def.hp : 1;
+    const role = me.seat === 0 ? (me.vehType === 'tank' ? 'Clic : canon' : 'ZQSD : conduire') : 'Passager';
+    vp.style.display = 'block';
+    vp.innerHTML = `<b>${def ? esc(def.name) : 'Véhicule'}</b> &nbsp; ❤ ${hp}/${mh} &nbsp;·&nbsp; ${role} &nbsp;·&nbsp; <b>E</b> descendre`;
+  } else if (me.alive && S.nearVeh) {
+    const def = VEHICLES[S.nearVeh.type];
+    vp.style.display = 'block';
+    vp.innerHTML = `<b>E</b> &nbsp; Monter dans le ${def ? esc(def.name) : 'véhicule'}`;
+  } else if (vp.style.display !== 'none') vp.style.display = 'none';
   hud.setHp(me.alive ? me.hp : 0);
   const a = me.ammo[me.cur] || { mag: 0, res: 0 };
   const isMagic = me.alive && WEAPONS[me.cur] && WEAPONS[me.cur].kind === 'magic';
@@ -1561,6 +1729,8 @@ function loop(t) {
   updateWeapon(dt);
   sendState(dt);
   updateRemotes(dt);
+  updateVehicles(dt);
+  updateMyVehicle();
   updateAimTarget();
   updateCamera(dt);
   updateSunShadow();
@@ -1678,6 +1848,7 @@ function setupInput() {
     if (e.code === 'Space') S.jumpQueued = performance.now() + 150;
     if (e.code === 'Enter' || e.code === 'KeyY' || e.code === 'KeyT') { e.preventDefault(); setUi('chat'); return; }
     if (!me.alive) return;
+    if (e.code === 'KeyE') { toggleVehicle(); return; } // entrer / sortir d'un véhicule
     const bySlot = (s) => me.weapons.find((id) => WEAPONS[id].slot === s);
     if (e.code === 'Digit1' || e.code === 'Numpad1') { const id = bySlot(1); if (id) switchWeapon(id); }
     if (e.code === 'Digit2' || e.code === 'Numpad2') { const id = bySlot(2); if (id) switchWeapon(id); }
@@ -1768,6 +1939,7 @@ function setupNet() {
       const p = S.players.get(e[0]);
       if (p) pushSnap(p, e, m.st);
     }
+    if (m.v) pushVehSnap(m.v, m.st);
   });
   on('pjoin', (m) => { if (S.active && m.p.id !== S.me.id && !S.players.has(m.p.id)) addRemote(m.p); });
   on('pleave', (m) => { const p = S.players.get(m.id); if (p) { removeAvatar(p); S.players.delete(m.id); } });
@@ -1794,6 +1966,8 @@ function setupNet() {
     }
     if (m.map !== S.mapId) loadMap(m.map);
     if (S.cfg.br) setupBR(m.zone, m.loot); else clearBR();
+    S.me.veh = null; S.me.seat = -1; S.me.vehType = null;
+    setupVehicles(m.vehicles);
     S.me.alive = false; S.me.eliminated = false;
     hud.endScreen(false);
     hud.death(false);
@@ -1886,6 +2060,42 @@ function setupNet() {
   on('turret', (m) => { if (!S.active) return; if (m.add) spawnTurret(m); else killTurret(m.id); });
   on('zone', (m) => { if (!S.active || !m.z) return; S.zone = m.z; applyZone(); });
   on('loot', (m) => { if (!S.active) return; if (m.add === false) removeLoot(m.id, false); });
+  // ── Véhicules ──
+  on('vseat', (m) => {
+    if (!S.active) return;
+    const v = S.vehicles.get(m.veh);
+    if (v) {
+      if (m.seat >= 0) { while (v.occ.length <= m.seat) v.occ.push(0); v.occ[m.seat] = m.pid; }
+      else { const i = v.occ.indexOf(m.pid); if (i >= 0) v.occ[i] = 0; }
+    }
+    // masque l'avatar d'un occupant (il est « dans » le véhicule)
+    const p = S.players.get(m.pid);
+    if (p) p.inVehicle = m.seat >= 0;
+  });
+  on('vmine', (m) => {
+    if (!S.active) return;
+    if (m.veh && m.seat >= 0) { S.me.veh = m.veh; S.me.seat = m.seat; S.me.vehType = m.ty || (S.vehicles.get(m.veh) || {}).type || null; S.me.scoped = 0; hud.scope(0); }
+    else { S.me.veh = null; S.me.seat = -1; S.me.vehType = null; }
+  });
+  on('vhit', (m) => { if (!S.active) return; const v = S.vehicles.get(m.veh); if (v) v.hp = m.hp; A.playHit && A.playHit(false); });
+  on('vcannon', (m) => {
+    if (!S.active) return;
+    const v = S.vehicles.get(m.veh); if (!v) return;
+    const s = Math.sin(v.yaw), c = Math.cos(v.yaw);
+    const mp = new THREE.Vector3(v.x - s * 3.2, v.y + 2.0, v.z - c * 3.2);
+    S.effects.burst(mp, null, 0xffcf7a, 16, 7, 0.1, 0.4, 0);
+    A.playShot && A.playShot('rpg', mp);
+  });
+  on('vboom', (m) => {
+    if (!S.active) return;
+    const p = m.p || [0, 0, 0];
+    const pos = new THREE.Vector3(p[0], p[1], p[2]);
+    S.effects.burst(pos, null, 0xff8a3a, 42, 12, 0.14, 0.9, 0);
+    S.effects.burst(pos, null, 0x333333, 24, 6, 0.2, 1.2, 0);
+    if (S.effects.ring) S.effects.ring(pos.clone().setY(0.1), 0xff6a2a, 3, 0.6);
+    A.playShot && A.playShot('rpg', pos);
+    removeVehicleMesh(m.veh);
+  });
   on('tfx', (m) => { if (!S.active) return; const tr = turrets.get(m.id); if (tr) { const from = tr.mesh.position.clone().setY(tr.mesh.position.y + 0.55); S.effects.tracer(from, new THREE.Vector3(m.e[0], m.e[1], m.e[2]), 300, 0x6affc0); A.playShot('smg', tr.mesh.position); } });
   on('nadefx', (m) => { const p = S.players.get(m.id); if (p) A.playShot('throw', { x: p.x, y: p.y + 1.4, z: p.z }); });
   on('cfx', (m) => {
