@@ -896,7 +896,7 @@ function spawnLoot(l) {
   const ring = new THREE.Mesh(new THREE.RingGeometry(0.28, 0.42, 20), new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthWrite: false }));
   ring.rotation.x = -Math.PI / 2; ring.position.y = 0.04; ring.userData.noAO = true; g.add(ring);
   let wm = null;
-  try { wm = buildWeapon(l.w, null, { detail: false, shadows: false }); wm.scale.setScalar(0.7); wm.position.y = 0.6; g.add(wm); } catch { /* arme inconnue */ }
+  try { wm = buildWeapon(l.w, null, { detail: false, shadows: false }); wm.scale.setScalar(0.7); wm.position.y = 0.6; wm.visible = false; g.add(wm); } catch { /* arme inconnue */ }
   g.userData.spin = wm; g.userData.base = l.p[1]; g.userData.rar = l.r || 0;
   S.scene.add(g);
   lootMeshes.set(l.id, g);
@@ -923,8 +923,21 @@ function updateBRClient(dt) {
   // création étalée du loot : quelques modèles par frame plutôt qu'un gros pic
   for (let i = 0; i < 4 && lootQueue.length; i++) spawnLoot(lootQueue.shift());
   const t = performance.now() / 1000;
+  // LOD : le modèle d'arme détaillé n'est affiché/animé que près du joueur.
+  // Le faisceau + l'anneau coloré restent visibles de loin (marqueur de loot).
+  const mx = S.me.body.x, mz = S.me.body.z;
+  const LOD2 = 52 * 52; // rayon² d'affichage du modèle
   for (const g of lootMeshes.values()) {
-    if (g.userData.spin) { g.userData.spin.rotation.y += dt * 1.8; g.userData.spin.position.y = 0.6 + Math.sin(t * 2 + g.position.x) * 0.08; }
+    const wm = g.userData.spin;
+    if (!wm) continue;
+    const near = (g.position.x - mx) ** 2 + (g.position.z - mz) ** 2 < LOD2;
+    if (near) {
+      if (!wm.visible) wm.visible = true;
+      wm.rotation.y += dt * 1.8;
+      wm.position.y = 0.6 + Math.sin(t * 2 + g.position.x) * 0.08;
+    } else if (wm.visible) {
+      wm.visible = false;
+    }
   }
   if (S.zone && S.me.alive) {
     const d = Math.hypot(S.me.body.x - S.zone.cx, S.me.body.z - S.zone.cz);
@@ -1506,6 +1519,27 @@ function autoQuality(now) {
   } else fpsWin.good = 0;
 }
 
+// Grandes cartes : l'ombre du soleil suit le joueur avec un cadre serré (nettes + peu coûteuses).
+// Le centre est aligné sur la grille de texels pour éviter le scintillement des bords d'ombre.
+function updateSunShadow() {
+  const w = S.world; if (!w) return;
+  // grande carte : le ciel (et ses nuages) suit la caméra pour rester dans le plan « far »
+  const rig = w.userData.skyRig;
+  if (rig) {
+    const cx = S.camera.position.x, cz = S.camera.position.z;
+    rig.sky.position.set(cx, 0, cz);
+    rig.clouds.position.set(cx, 0, cz);
+  }
+  const sf = w.userData.shadowFollow; if (!sf) return;
+  const sun = w.userData.sun; if (!sun || !sun.castShadow) return;
+  const b = S.me.body;
+  const tx = Math.round(b.x / sf.texel) * sf.texel, tz = Math.round(b.z / sf.texel) * sf.texel;
+  sun.target.position.set(tx, 0, tz);
+  sun.position.set(tx + sf.dir.x * sf.dist, sf.dir.y * sf.dist, tz + sf.dir.z * sf.dist);
+  sun.target.updateMatrixWorld();
+  sun.updateMatrixWorld();
+}
+
 function loop(t) {
   requestAnimationFrame(loop);
   const dt = Math.min(0.05, (t - (S.last || t)) / 1000);
@@ -1529,6 +1563,7 @@ function loop(t) {
   updateRemotes(dt);
   updateAimTarget();
   updateCamera(dt);
+  updateSunShadow();
   updateViewmodel(dt);
   updateProjectiles(dt);
   updateWorldFx(dt);
