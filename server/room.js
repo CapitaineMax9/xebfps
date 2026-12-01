@@ -1010,10 +1010,10 @@ export class Room {
       const l = Math.hypot(dx, dy, dz);
       if (!(l > 0.5 && l < 1.5)) continue;
       dx /= l; dy /= l; dz /= l;
-      const mh = raycastMap(boxes, o[0], o[1], o[2], dx, dy, dz, w.range);
+      // les balles traversent tous les décors (murs, caisses, conteneurs) : portée pleine
       if (w.pierce) {
-        // le railgun traverse tous les joueurs alignés (mais pas les murs)
-        const wallT = Math.min(mh.t, w.range);
+        // le railgun traverse tous les joueurs alignés
+        const wallT = w.range;
         let any = 0;
         for (const { q, s } of enemies) {
           const r = rayPlayer(o[0], o[1], o[2], dx, dy, dz, wallT, s.x, s.y, s.z, s.c, 0, s.yaw);
@@ -1028,7 +1028,7 @@ export class Room {
         ends.push([+(o[0] + dx * wallT).toFixed(2), +(o[1] + dy * wallT).toFixed(2), +(o[2] + dz * wallT).toFixed(2), any]);
         continue;
       }
-      let best = mh.t, bestQ = null, bestG = -1;
+      let best = w.range, bestQ = null, bestG = -1;
       for (const { q, s } of enemies) {
         const r = rayPlayer(o[0], o[1], o[2], dx, dy, dz, best, s.x, s.y, s.z, s.c, 0, s.yaw);
         if (r && r.t < best) { best = r.t; bestQ = q; bestG = r.g; }

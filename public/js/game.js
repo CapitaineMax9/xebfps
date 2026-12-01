@@ -660,7 +660,7 @@ function shoot() {
   if (!w.projectile) {
     for (let i = 0; i < dirs.length; i++) {
       const d = new THREE.Vector3(...dirs[i]);
-      const hit = localTrace(o, d, w.pierce ? Math.min(raycastMap(S.map.boxes, o.x, o.y, o.z, d.x, d.y, d.z, w.range).t, w.range) : w.range, w.pierce);
+      const hit = localTrace(o, d, w.range, w.pierce); // les balles traversent les murs
       shotVisual(w, muzzleWorld, hit.point, i, hit.normal, hit.map);
       if (hit.player) S.effects.blood(hit.point, d, hit.head);
     }
@@ -1093,17 +1093,16 @@ function muzzleWorldPos() {
 const tmpHB = new THREE.Vector3();
 const tmpV1 = new THREE.Vector3(), tmpV2 = new THREE.Vector3(), tmpV3 = new THREE.Vector3();
 function localTrace(o, d, range, pierce = false) {
-  const mh = raycastMap(S.map.boxes, o.x, o.y, o.z, d.x, d.y, d.z, range);
-  let best = Math.min(mh.t, range), pl = null, head = false;
-  const normal = new THREE.Vector3(mh.nx, mh.ny, mh.nz);
+  // les balles ignorent les murs : le traceur va jusqu'au joueur touché ou à portée pleine
+  let best = range, pl = null, head = false;
   for (const p of S.players.values()) {
-    if (pierce) break; // le rayon du railgun va jusqu'au mur
+    if (pierce) break;
     if (!p.alive || (S.cfg.teams && p.team === S.me.team)) continue;
     const r = rayPlayer(o.x, o.y, o.z, d.x, d.y, d.z, best, p.x, p.y, p.z, p.ct > 0.5, 0, p.yaw);
     if (r && r.t < best) { best = r.t; pl = p; head = r.g === HIT_HEAD; }
   }
   tmpHB.copy(o).addScaledVector(d, best);
-  return { point: tmpHB.clone(), normal, player: pl, head, map: !pl && mh.t <= range };
+  return { point: tmpHB.clone(), normal: new THREE.Vector3(0, 1, 0), player: pl, head, map: false };
 }
 
 function knifeAttack(heavy) {

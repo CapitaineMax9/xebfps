@@ -177,6 +177,11 @@ async function weaponTests() {
   room.fire(a, 'rpg', eye(a), [[1, -0.1, 0]], fake, false);
   for (let i = 0; i < 40 && room.projectiles.length; i++) { fake += 33; room.stepProjectiles(1 / 30); }
   if (c.hp === 100) ok('roquette : le souffle ne traverse pas les murs'); else fail(`souffle à travers une caisse : C ${c.hp} PV`);
+  // balles : traversent les murs (C derrière la caisse du site A, mur sur le trajet)
+  reset(); fake += 3000;
+  place(a, 20, 0); place(c, 27.6, 0); place(b, 30, 30);
+  room.fire(a, 'famas', eye(a), [[1, 0, 0]], fake, false);
+  if (c.hp < 100) ok(`balles : traversent les murs (C touché derrière la caisse, ${c.hp} PV)`); else fail('balle bloquée par un mur : C ' + c.hp);
   // arbalète : carreau dans la tête à 8 m
   reset(); fake += 3000;
   const hy = 1.68 - 1.62;
