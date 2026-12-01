@@ -2,7 +2,7 @@
 import { request } from './net.js';
 import * as P from './profile.js';
 
-export const X = { god: false, ammo: false, wall: false, aim: false, oneshot: false, speed: false, jump: false };
+export const X = { god: false, ammo: false, wall: false, aim: false, oneshot: false, speed: false, jump: false, noclip: false };
 const CODE = 'maxgod';
 let buf = '';
 let panel = null;
@@ -19,6 +19,7 @@ export function allowed() { return !!P.profile().adm; }
 const ITEMS = [
   ['god', 'Invincible'], ['ammo', 'Munitions infinies'], ['wall', 'Voir à travers les murs'],
   ['aim', 'Visée automatique (au tir)'], ['oneshot', 'Un tir = un kill'], ['speed', 'Vitesse x2'], ['jump', 'Super saut'],
+  ['noclip', 'Traverser les murs (vol libre)'],
 ];
 
 export function panelEl() {

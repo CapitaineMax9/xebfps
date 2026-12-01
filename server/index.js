@@ -249,7 +249,7 @@ async function handleRequest(c, ws, m) {
       if (!ACC.isAdmin(acc)) return reply({ error: 'Requête inconnue.' });
       const f = m.f && typeof m.f === 'object' ? m.f : {};
       c.cheats = {};
-      for (const k of ['god', 'oneshot', 'ammo', 'wall', 'aim', 'speed', 'jump']) c.cheats[k] = !!f[k];
+      for (const k of ['god', 'oneshot', 'ammo', 'wall', 'aim', 'speed', 'jump', 'noclip']) c.cheats[k] = !!f[k];
       if (c.player) { c.player.cheats = c.cheats; if (Object.values(c.cheats).some(Boolean)) c.player.cheatedMatch = true; }
       return reply({ ok: true });
     }
