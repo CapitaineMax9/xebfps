@@ -660,7 +660,7 @@ function shoot() {
   if (!w.projectile) {
     for (let i = 0; i < dirs.length; i++) {
       const d = new THREE.Vector3(...dirs[i]);
-      const hit = localTrace(o, d, w.pierce ? Math.min(raycastMap(S.map.boxes, o.x, o.y, o.z, d.x, d.y, d.z, w.range).t, w.range) : w.range, w.pierce);
+      const hit = localTrace(o, d, w.range, w.pierce); // les balles traversent les murs
       shotVisual(w, muzzleWorld, hit.point, i, hit.normal, hit.map);
       if (hit.player) S.effects.blood(hit.point, d, hit.head);
     }
@@ -1093,17 +1093,16 @@ function muzzleWorldPos() {
 const tmpHB = new THREE.Vector3();
 const tmpV1 = new THREE.Vector3(), tmpV2 = new THREE.Vector3(), tmpV3 = new THREE.Vector3();
 function localTrace(o, d, range, pierce = false) {
-  const mh = raycastMap(S.map.boxes, o.x, o.y, o.z, d.x, d.y, d.z, range);
-  let best = Math.min(mh.t, range), pl = null, head = false;
-  const normal = new THREE.Vector3(mh.nx, mh.ny, mh.nz);
+  // les balles ignorent les murs : le traceur va jusqu'au joueur touché ou à portée pleine
+  let best = range, pl = null, head = false;
   for (const p of S.players.values()) {
-    if (pierce) break; // le rayon du railgun va jusqu'au mur
+    if (pierce) break;
     if (!p.alive || (S.cfg.teams && p.team === S.me.team)) continue;
     const r = rayPlayer(o.x, o.y, o.z, d.x, d.y, d.z, best, p.x, p.y, p.z, p.ct > 0.5, 0, p.yaw);
     if (r && r.t < best) { best = r.t; pl = p; head = r.g === HIT_HEAD; }
   }
   tmpHB.copy(o).addScaledVector(d, best);
-  return { point: tmpHB.clone(), normal, player: pl, head, map: !pl && mh.t <= range };
+  return { point: tmpHB.clone(), normal: new THREE.Vector3(0, 1, 0), player: pl, head, map: false };
 }
 
 function knifeAttack(heavy) {
@@ -1267,6 +1266,31 @@ function toggleScope() {
   A.playZoom();
 }
 
+// Vol libre sans collision (triche noclip) : on avance dans la direction du regard,
+// Espace pour monter, Ctrl pour descendre, Shift pour aller vite. On reste dans les
+// bornes de hauteur acceptées par le serveur (pas de « correction » côté serveur).
+function noclipMove(dt, k, typing) {
+  const me = S.me, b = me.body;
+  let fwd = 0, side = 0, up = 0;
+  if (!typing && S.ui === null) {
+    if (k.has('KeyW') || k.has('ArrowUp')) fwd += 1;
+    if (k.has('KeyS') || k.has('ArrowDown')) fwd -= 1;
+    if (k.has('KeyD') || k.has('ArrowRight')) side += 1;
+    if (k.has('KeyA') || k.has('ArrowLeft')) side -= 1;
+    if (k.has('Space')) up += 1;
+    if (k.has('ControlLeft') || k.has('ControlRight') || k.has('KeyC')) up -= 1;
+  }
+  const sp = (k.has('ShiftLeft') || k.has('ShiftRight') ? 20 : 9) * dt;
+  const cp = Math.cos(me.pitch);
+  const fx = -Math.sin(me.yaw) * cp, fy = Math.sin(me.pitch), fz = -Math.cos(me.yaw) * cp;
+  const rx = Math.cos(me.yaw), rz = -Math.sin(me.yaw);
+  b.x += (fx * fwd + rx * side) * sp;
+  b.z += (fz * fwd + rz * side) * sp;
+  b.y += (fy * fwd + up) * sp;
+  b.y = Math.max(0.1, Math.min(28, b.y)); // bornes serveur : -5 < y < 30
+  b.vx = b.vy = b.vz = 0; b.onGround = true; b.crouch = false; b.crouchT = 0;
+}
+
 function updateMovement(dt) {
   const me = S.me;
   const b = me.body;
@@ -1275,6 +1299,8 @@ function updateMovement(dt) {
   if (me.veh) { if (me.seat === 0) driveInput(dt); return; }
   const k = S.keys;
   const typing = S.ui === 'chat';
+  // noclip : vol libre à travers les murs (triche « Traverser les murs »)
+  if (X.noclip && allowed()) { noclipMove(dt, k, typing); return; }
   let fwd = 0, side = 0;
   if (!typing && S.ui === null) {
     if (k.has('KeyW') || k.has('ArrowUp')) fwd += 1;
