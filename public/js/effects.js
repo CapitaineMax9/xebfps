@@ -48,7 +48,40 @@ export class Effects {
     this.spriteFree = [];
     this._circFree = [];
     this._ringFree = [];
+    // pools d'OBJETS : les Sprite et l'état des particules sont recyclés
+    // (une explosion créait ~78 Sprite + ~76 Vector3 + ~76 objets → gros pic GC).
+    this._sprFree = [];
+    this._pFree = [];
+    this._decalFree = [];
   }
+
+  // Décal recyclé (traces de brûlure / impacts) : géométrie et matériau partagés
+  _acqDecal() {
+    const m = this._decalFree.pop() || new THREE.Mesh(this.decalGeo, this.decalMat);
+    m.visible = true; m.rotation.set(0, 0, 0); m.scale.set(1, 1, 1);
+    return m;
+  }
+  _pushDecal(m) {
+    this.group.add(m); this.decals.push(m);
+    if (this.decals.length > 120) { const old = this.decals.shift(); this.group.remove(old); if (this._decalFree.length < 160) this._decalFree.push(old); }
+  }
+
+  // Sprite recyclé : on réutilise l'objet Three.js (sa géométrie, ses matrices)
+  _acqSprite(mat) {
+    const s = this._sprFree.pop() || new THREE.Sprite();
+    s.material = mat; s.visible = true; s.material.rotation = 0;
+    return s;
+  }
+  _relSprite(s) { s.visible = false; if (this._sprFree.length < 800) this._sprFree.push(s); }
+
+  // Particule recyclée : on garde le Vector3 de vélocité pour éviter d'en réallouer un
+  _addParticle(s, vx, vy, vz, life, g, sz, flash) {
+    let p = this._pFree.pop();
+    if (p) { p.v.set(vx, vy, vz); p.t = 0; p.life = life; p.g = g; p.sz = sz; p.flash = flash; p.s = s; }
+    else p = { s, v: new THREE.Vector3(vx, vy, vz), t: 0, life, g, sz, flash };
+    this.particles.push(p);
+  }
+  _relParticle(p) { p.s = null; if (this._pFree.length < 2000) this._pFree.push(p); }
 
   _acqMat(color, additive) {
     const m = this.spriteFree.pop();
@@ -97,13 +130,14 @@ export class Effects {
     const cols = [0xff3fa4, 0xffd23f, 0x22e0ff, 0x7a3cff, 0x3ff0a0, 0xff6a13];
     for (let i = 0; i < count; i++) {
       const mat = this._acqMat(cols[i % cols.length], false);
-      const s = new THREE.Sprite(mat);
+      const s = this._acqSprite(mat);
       s.position.copy(from);
       const sz = 0.04 + Math.random() * 0.04;
       s.scale.set(sz, sz, sz);
-      const v = dir.clone().multiplyScalar(8 + Math.random() * 10).add(new THREE.Vector3((Math.random() - 0.5) * 4, (Math.random() - 0.2) * 3, (Math.random() - 0.5) * 4));
+      const sp = 8 + Math.random() * 10;
+      const vx = dir.x * sp + (Math.random() - 0.5) * 4, vy = dir.y * sp + (Math.random() - 0.2) * 3, vz = dir.z * sp + (Math.random() - 0.5) * 4;
       this.group.add(s);
-      this.particles.push({ s, v, t: 0, life: 1.2 + Math.random() * 0.8, g: 5, sz });
+      this._addParticle(s, vx, vy, vz, 1.2 + Math.random() * 0.8, 5, sz, false);
     }
   }
 
@@ -114,43 +148,41 @@ export class Effects {
 
   explosion(pos) {
     // flash central
-    const f = new THREE.Sprite(this.flashMat);
+    const f = this._acqSprite(this.flashMat);
     f.position.copy(pos); f.scale.set(5, 5, 5);
     this.group.add(f);
-    this.particles.push({ s: f, v: new THREE.Vector3(), t: 0, life: 0.14, g: 0, sz: 5, flash: true });
+    this._addParticle(f, 0, 0, 0, 0.14, 0, 5, true);
     this.burst(pos, null, 0xffcc66, 30, 8, 0.6, 0.7, 0);
     this.burst(pos, new THREE.Vector3(0, 0.6, 0), 0xff6a20, 24, 5, 0.9, 0.9, -1.5);
     this.burst(pos, new THREE.Vector3(0, 1, 0), 0x7a7068, 22, 2.5, 1.3, 2.4, -0.6);
     this.light.position.copy(pos); this.light.intensity = 60; this.light.distance = 18; this.lightT = 0.18;
-    const scorch = new THREE.Mesh(this.decalGeo, this.decalMat);
+    const scorch = this._acqDecal();
     scorch.position.copy(pos).setY(Math.max(0.015, pos.y)); scorch.rotation.x = -Math.PI / 2; scorch.scale.set(22, 22, 22);
-    this.group.add(scorch); this.decals.push(scorch);
+    this._pushDecal(scorch);
   }
 
   decal(pos, normal) {
-    const m = new THREE.Mesh(this.decalGeo, this.decalMat);
+    const m = this._acqDecal();
     m.position.copy(pos).addScaledVector(normal, 0.01);
     m.lookAt(pos.clone().add(normal));
     m.rotateZ(Math.random() * 6.28);
     const s = 0.7 + Math.random() * 0.6;
     m.scale.set(s, s, s);
-    this.group.add(m);
-    this.decals.push(m);
-    if (this.decals.length > 120) { const old = this.decals.shift(); this.group.remove(old); }
+    this._pushDecal(m);
   }
 
   burst(pos, normal, color, count = 8, speed = 2.5, size = 0.06, life = 0.5, gravity = 6) {
     const additive = color === 0xffcc66 || color === 0xff6a20;
     for (let i = 0; i < count; i++) {
       const mat = this._acqMat(color, additive);
-      const s = new THREE.Sprite(mat);
+      const s = this._acqSprite(mat);
       s.position.copy(pos);
       const sz = size * (0.6 + Math.random() * 0.8);
       s.scale.set(sz, sz, sz);
-      const v = new THREE.Vector3((Math.random() - 0.5), (Math.random() - 0.5), (Math.random() - 0.5)).multiplyScalar(speed);
-      if (normal) v.addScaledVector(normal, speed * 0.8);
+      let vx = (Math.random() - 0.5) * speed, vy = (Math.random() - 0.5) * speed, vz = (Math.random() - 0.5) * speed;
+      if (normal) { vx += normal.x * speed * 0.8; vy += normal.y * speed * 0.8; vz += normal.z * speed * 0.8; }
       this.group.add(s);
-      this.particles.push({ s, v, t: 0, life: life * (0.6 + Math.random() * 0.8), g: gravity, sz });
+      this._addParticle(s, vx, vy, vz, life * (0.6 + Math.random() * 0.8), gravity, sz, false);
     }
   }
 
@@ -165,13 +197,13 @@ export class Effects {
   }
 
   muzzleFlash(worldPos, scale = 1) {
-    const s = new THREE.Sprite(this.flashMat);
+    const s = this._acqSprite(this.flashMat);
     s.position.copy(worldPos);
     const sz = (0.25 + Math.random() * 0.15) * scale;
     s.scale.set(sz, sz, sz);
     s.material.rotation = Math.random() * 6.28;
     this.group.add(s);
-    this.particles.push({ s, v: new THREE.Vector3(), t: 0, life: 0.05, g: 0, sz, flash: true });
+    this._addParticle(s, 0, 0, 0, 0.05, 0, sz, true);
     this.light.color.setHex(0xffc070);
     this.light.position.copy(worldPos);
     this.light.intensity = 6 * scale;
@@ -180,13 +212,13 @@ export class Effects {
 
   // Éclat lumineux coloré au lancer d'un sort
   castFlash(worldPos, color = 0x9bd1ff) {
-    const s = new THREE.Sprite(this.flashMat);
+    const s = this._acqSprite(this.flashMat);
     s.position.copy(worldPos);
     const sz = 0.34;
     s.scale.set(sz, sz, sz);
     s.material.rotation = Math.random() * 6.28;
     this.group.add(s);
-    this.particles.push({ s, v: new THREE.Vector3(), t: 0, life: 0.09, g: 0, sz, flash: true });
+    this._addParticle(s, 0, 0, 0, 0.09, 0, sz, true);
     this.light.color.setHex(color);
     this.light.position.copy(worldPos);
     this.light.intensity = 12;
@@ -253,7 +285,7 @@ export class Effects {
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
       p.t += dt;
-      if (p.t >= p.life) { this.group.remove(p.s); if (!p.flash) this._relMat(p.s.material); this.particles.splice(i, 1); continue; }
+      if (p.t >= p.life) { this.group.remove(p.s); if (!p.flash) this._relMat(p.s.material); this._relSprite(p.s); this.particles.splice(i, 1); this._relParticle(p); continue; }
       p.v.y -= p.g * dt;
       if (p.g < 0) p.v.multiplyScalar(1 - dt * 1.5); // fumée : ralentit et monte
       p.s.position.addScaledVector(p.v, dt);
@@ -298,7 +330,7 @@ export class Effects {
 
   clear() {
     for (const t of this.tracers) this.group.remove(t.m);
-    for (const p of this.particles) { this.group.remove(p.s); if (!p.flash) this._relMat(p.s.material); }
+    for (const p of this.particles) { this.group.remove(p.s); if (!p.flash) this._relMat(p.s.material); this._relSprite(p.s); this._relParticle(p); }
     for (const d of this.decals) this.group.remove(d);
     if (this.rings) { for (const r of this.rings) { this.group.remove(r.m); if (this._ringFree.length < 64) this._ringFree.push(r.m.material); else r.m.material.dispose(); } this.rings = []; }
     if (this.circles) { for (const c of this.circles) { this.group.remove(c.m); if (this._circFree.length < 64) this._circFree.push(c.m.material); else c.m.material.dispose(); } this.circles = []; }
