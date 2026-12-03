@@ -1689,7 +1689,10 @@ function applyLevel() {
 // mesure des FPS réels pendant la partie et ajustement automatique
 const fpsWin = { t0: 0, n: 0, good: 0 };
 function autoQuality(now) {
-  const playing = S.active && S.locked && S.ui === null && !document.hidden;
+  // En lunette (sniper), le FOV réduit fait grimper les FPS artificiellement : on
+  // ignore cette mesure, sinon la qualité "Auto" monte d'un cran et reconstruit toute
+  // la map → gros gel de l'écran pile quand on vise. On ne mesure pas pendant le zoom.
+  const playing = S.active && S.locked && S.ui === null && !document.hidden && !(S.me && S.me.scoped);
   if (!playing) { fpsWin.t0 = 0; return; }
   if (!fpsWin.t0) { fpsWin.t0 = now; fpsWin.n = 0; return; }
   fpsWin.n++;
