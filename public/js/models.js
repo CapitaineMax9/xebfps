@@ -1,8 +1,40 @@
 // Modèles low-poly des armes, couteaux et personnages.
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { SKINS } from '/shared/skins.js';
 import { WEAPONS } from '/shared/weapons.js';
 import { skinTexture, skinFinish } from './skinTex.js';
+
+// ── Fusion des boîtes statiques d'un avatar (perf : ~45 draw calls → ~15) ──────
+// Chaque groupe animé (hanches, buste, tête, jambes, épaules…) reste intact :
+// on ne fusionne que ses boîtes décoratives statiques, en gardant les bras (IK)
+// et l'arme séparés. La couleur passe dans les « vertex colors » (rendu identique) ;
+// les parties métalliques (visière, écusson, casque) gardent leur matériau brillant.
+const AVATAR_MATTE = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.82, metalness: 0 });
+function bakeColor(geo, color) {
+  const n = geo.attributes.position.count;
+  const a = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) { a[i * 3] = color.r; a[i * 3 + 1] = color.g; a[i * 3 + 2] = color.b; }
+  geo.setAttribute('color', new THREE.BufferAttribute(a, 3));
+}
+function mergeAvatarStatics(root) {
+  const groups = [];
+  root.traverse((o) => { if (o.isGroup) groups.push(o); });
+  for (const g of groups) {
+    const matte = []; const shiny = new Map();
+    for (const c of [...g.children]) {
+      if (!c.isMesh || !c.userData.mergeable) continue;
+      c.updateMatrix();
+      const geo = c.geometry.clone().applyMatrix4(c.matrix);
+      const m = c.material;
+      if ((m.metalness || 0) < 0.12) { bakeColor(geo, m.color); matte.push(geo); }
+      else { if (!shiny.has(m)) shiny.set(m, []); shiny.get(m).push(geo); }
+      g.remove(c); c.geometry.dispose();
+    }
+    if (matte.length) { const me = new THREE.Mesh(matte.length > 1 ? mergeGeometries(matte, false) : matte[0], AVATAR_MATTE); me.castShadow = true; g.add(me); }
+    for (const [m, arr] of shiny) { const me = new THREE.Mesh(arr.length > 1 ? mergeGeometries(arr, false) : arr[0], m); me.castShadow = true; g.add(me); }
+  }
+}
 
 // ── Géométries avec UV à l'échelle (pour que le motif du skin ait une densité constante)
 const UV_SCALE = 2.8; // répétitions par mètre
@@ -989,6 +1021,7 @@ export function buildAvatar(outfitIdx) {
   const box = (w, h, d, m, x = 0, y = 0, z = 0, parent = null) => {
     const me = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m);
     me.position.set(x, y, z); me.castShadow = true;
+    me.userData.mergeable = true; // boîte statique → fusionnable dans son groupe
     if (parent) parent.add(me);
     return me;
   };
@@ -1053,6 +1086,7 @@ export function buildAvatar(outfitIdx) {
   const weaponAnchor = new THREE.Group(); weaponAnchor.position.set(0.1, -0.1, -0.22); aim.add(weaponAnchor);
 
   root.userData = { hips, spine, head, aim, legs, arms, shoulders, weaponAnchor, leftZ: -0.32, mats: Object.values(M) };
+  mergeAvatarStatics(root); // fusionne les boîtes statiques (gros gain de draw calls)
   return root;
 }
 
